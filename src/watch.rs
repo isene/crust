@@ -38,6 +38,8 @@ pub struct Watch {
     wd: i32,
     path: PathBuf,
     added: std::collections::HashSet<PathBuf>,
+    /// The folder each added watch is on, by the number inotify gave it.
+    wds: std::collections::HashMap<i32, PathBuf>,
 }
 
 // What changes a listing: a file comes, goes, is renamed, written or
@@ -58,7 +60,7 @@ impl Watch {
         // SAFETY: nothing else owns the descriptor.
         let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
         crate::input::wake_on(fd.as_raw_fd(), "WATCH");
-        Some(Watch { fd, wd: -1, path: PathBuf::new(), added: Default::default() })
+        Some(Watch { fd, wd: -1, path: PathBuf::new(), added: Default::default(), wds: Default::default() })
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -101,12 +103,51 @@ impl Watch {
             let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
             // SAFETY: a plain inotify call on a descriptor we own, with a
             // path that ends in a zero byte.
-            if unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), c.as_ptr(), MASK) } < 0 { return false; }
+            let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), c.as_ptr(), MASK) };
+            if wd < 0 { return false; }
             self.added.insert(path.to_path_buf());
+            self.wds.insert(wd, path.to_path_buf());
             true
         }
         #[cfg(not(target_os = "linux"))]
         false
+    }
+
+    /// Read away what the kernel has reported, and say which folders
+    /// changed. None when the kernel lost events, so any folder may have
+    /// changed. A folder that is gone is dropped from the watch, and a new
+    /// one made under its name is watched again on the next [`Watch::add`].
+    pub fn changed(&mut self) -> Option<std::collections::HashSet<PathBuf>> {
+        let mut out = std::collections::HashSet::new();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let mut lost = false;
+            let mut buf = [0u8; 4096];
+            loop {
+                // SAFETY: the buffer is ours and as long as we say.
+                let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 { break; }
+                let mut i = 0;
+                while i + 16 <= n as usize {
+                    // struct inotify_event: wd, mask, cookie, len, name.
+                    let wd = i32::from_ne_bytes(buf[i..i + 4].try_into().unwrap());
+                    let mask = u32::from_ne_bytes(buf[i + 4..i + 8].try_into().unwrap());
+                    let len = u32::from_ne_bytes(buf[i + 12..i + 16].try_into().unwrap()) as usize;
+                    i += 16 + len;
+                    if mask & libc::IN_Q_OVERFLOW != 0 { lost = true; }
+                    let path = if wd == self.wd { Some(self.path.clone()) } else { self.wds.get(&wd).cloned() };
+                    let Some(path) = path else { continue };
+                    if mask & libc::IN_IGNORED != 0 && wd != self.wd {
+                        self.wds.remove(&wd);
+                        self.added.remove(&path);
+                    }
+                    out.insert(path);
+                }
+            }
+            if lost { return None; }
+        }
+        Some(out)
     }
 
     /// The folder being watched.
@@ -187,6 +228,28 @@ mod tests {
         assert!(readable(&w) && w.drain());
         std::fs::write(dir.join("x"), "x").unwrap();
         assert!(!w.drain());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn changed_names_the_folders_that_changed() {
+        let dir = std::env::temp_dir().join(format!("crust-watch-changed-{}", std::process::id()));
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let mut w = Watch::new().unwrap();
+        assert!(w.add(&a) && w.add(&b));
+        assert_eq!(w.changed(), Some(Default::default()));
+        std::fs::write(b.join("x"), "x").unwrap();
+        assert_eq!(w.changed(), Some([b.clone()].into()));
+        // A folder that goes is dropped, and one made in its place is
+        // watched again when added.
+        std::fs::remove_dir_all(&a).unwrap();
+        assert!(w.changed().unwrap().contains(&a));
+        std::fs::create_dir_all(&a).unwrap();
+        assert!(w.add(&a));
+        std::fs::write(a.join("y"), "y").unwrap();
+        assert_eq!(w.changed(), Some([a.clone()].into()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
