@@ -4,7 +4,8 @@
 //! removed. Looking every two seconds wakes the processor 43,000 times
 //! a day for nothing. With a [`Watch`] the kernel wakes the program
 //! when the folder changes, and [`Input::getchr`](crate::Input::getchr)
-//! returns `"WATCH"`.
+//! returns `"WATCH"`. [`Watch::dir`] follows one folder that changes;
+//! [`Watch::add`] keeps many at once.
 //!
 //! ```no_run
 //! use crust::{Input, Watch};
@@ -28,14 +29,22 @@
 
 use std::path::{Path, PathBuf};
 
-/// One watched folder. The watch ends when this is dropped.
+/// One watched folder, and any number added with [`Watch::add`]. The
+/// watch ends when this is dropped.
 pub struct Watch {
     #[cfg(target_os = "linux")]
     fd: std::os::fd::OwnedFd,
     #[cfg(target_os = "linux")]
     wd: i32,
     path: PathBuf,
+    added: std::collections::HashSet<PathBuf>,
 }
+
+// What changes a listing: a file comes, goes, is renamed, written or
+// gets new rights, or the folder itself goes.
+#[cfg(target_os = "linux")]
+const MASK: u32 = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO
+    | libc::IN_CLOSE_WRITE | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
 
 impl Watch {
     /// A watch with no folder yet. None where the system has no
@@ -49,7 +58,7 @@ impl Watch {
         // SAFETY: nothing else owns the descriptor.
         let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
         crate::input::wake_on(fd.as_raw_fd(), "WATCH");
-        Some(Watch { fd, wd: -1, path: PathBuf::new() })
+        Some(Watch { fd, wd: -1, path: PathBuf::new(), added: Default::default() })
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -69,12 +78,7 @@ impl Watch {
             unsafe {
                 if self.wd >= 0 { libc::inotify_rm_watch(self.fd.as_raw_fd(), self.wd); }
                 let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { self.wd = -1; return false };
-                // What changes a listing: a file comes, goes, is
-                // renamed, written or gets new rights, or the folder
-                // itself goes.
-                let mask = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO
-                    | libc::IN_CLOSE_WRITE | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
-                self.wd = libc::inotify_add_watch(self.fd.as_raw_fd(), c.as_ptr(), mask);
+                self.wd = libc::inotify_add_watch(self.fd.as_raw_fd(), c.as_ptr(), MASK);
             }
             self.path = path.to_path_buf();
             self.drain();
@@ -82,6 +86,27 @@ impl Watch {
         }
         #[cfg(not(target_os = "linux"))]
         { let _ = path; false }
+    }
+
+    /// Watch this folder too, beside the others, until the watch is
+    /// dropped. Costs nothing when it is watched already. A program that
+    /// reads many folders adds each, and sleeps until one changes. False
+    /// when the folder cannot be watched.
+    pub fn add(&mut self, path: &Path) -> bool {
+        if self.added.contains(path) { return true; }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::ffi::OsStrExt;
+            let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+            // SAFETY: a plain inotify call on a descriptor we own, with a
+            // path that ends in a zero byte.
+            if unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), c.as_ptr(), MASK) } < 0 { return false; }
+            self.added.insert(path.to_path_buf());
+            true
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 
     /// The folder being watched.
@@ -144,6 +169,24 @@ mod tests {
         std::fs::write(other.join("c"), "x").unwrap();
         assert!(w.drain());
         assert!(!w.dir(&dir.join("not-there")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn added_folders_all_wake_the_watch() {
+        let dir = std::env::temp_dir().join(format!("crust-watch-add-{}", std::process::id()));
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let mut w = Watch::new().unwrap();
+        assert!(w.add(&a) && w.add(&b) && w.add(&a));
+        assert!(!w.add(&dir.join("not-there")));
+        std::fs::write(a.join("x"), "x").unwrap();
+        assert!(readable(&w) && w.drain());
+        std::fs::write(b.join("x"), "x").unwrap();
+        assert!(readable(&w) && w.drain());
+        std::fs::write(dir.join("x"), "x").unwrap();
+        assert!(!w.drain());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
