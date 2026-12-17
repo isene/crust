@@ -290,7 +290,7 @@ pub fn under_bg(text: &str, color: u8) -> String {
             // An SGR run that clears the background: a full reset or SGR 49.
             Some(e) if seq.as_bytes()[e] == b'm' => {
                 out.push_str(&seq[..=e]);
-                if seq[2..e].split(';').any(|p| p.is_empty() || p == "0" || p == "49") {
+                if clears_bg(&seq[2..e]) {
                     out.push_str(&set);
                 }
                 rest = &seq[e + 1..];
@@ -305,6 +305,67 @@ pub fn under_bg(text: &str, color: u8) -> String {
     out.push_str(rest);
     out.push_str("\x1b[49m");
     out
+}
+
+/// The background under the visible characters `from..to` of styled
+/// text, its colours kept, as `under_bg` does for all of it: a selection
+/// inside a coloured line. Escape sequences take no place.
+pub fn under_bg_chars(text: &str, from: usize, to: usize, color: u8) -> String {
+    if from >= to {
+        return text.to_string();
+    }
+    let set = set_bg(color);
+    let mut out = String::with_capacity(text.len() + 32);
+    let (mut i, mut n, mut on) = (0, 0, false);
+    while i < text.len() {
+        if text.as_bytes()[i] == 0x1b {
+            let end = esc_end(text, i);
+            let seq = &text[i..end];
+            out.push_str(seq);
+            if on && seq.starts_with("\x1b[") && seq.ends_with('m') && clears_bg(&seq[2..seq.len() - 1]) {
+                out.push_str(&set);
+            }
+            i = end;
+            continue;
+        }
+        let len = text[i..].chars().next().map_or(1, char::len_utf8);
+        if n == from {
+            out.push_str(&set);
+            on = true;
+        } else if n == to {
+            out.push_str("\x1b[49m");
+            on = false;
+        }
+        out.push_str(&text[i..i + len]);
+        n += 1;
+        i += len;
+    }
+    if on {
+        out.push_str("\x1b[49m");
+    }
+    out
+}
+
+/// An SGR run's parameters that clear the background: a reset or SGR 49.
+fn clears_bg(params: &str) -> bool {
+    params.split(';').any(|p| p.is_empty() || p == "0" || p == "49")
+}
+
+/// Where the escape sequence at `i` ends: CSI at its final byte, OSC at
+/// BEL or ESC \, anything else after two bytes.
+fn esc_end(text: &str, i: usize) -> usize {
+    let b = text.as_bytes();
+    match b.get(i + 1) {
+        Some(b'[') => (i + 2..b.len()).find(|&j| (0x40..=0x7e).contains(&b[j])).map_or(b.len(), |j| j + 1),
+        Some(b']') => (i + 2..b.len())
+            .find_map(|j| match b[j] {
+                0x07 => Some(j + 1),
+                0x1b if b.get(j + 1) == Some(&b'\\') => Some(j + 2),
+                _ => None,
+            })
+            .unwrap_or(b.len()),
+        _ => (i + 2).min(b.len()),
+    }
 }
 
 /// Return the background to the terminal default (SGR 49).
@@ -362,6 +423,19 @@ mod tests {
         );
         assert_eq!(super::under_bg("x\x1b[mY", 1), "\x1b[48;5;1mx\x1b[m\x1b[48;5;1mY\x1b[49m");
         assert_eq!(super::under_bg("plain", 2), "\x1b[48;5;2mplain\x1b[49m");
+    }
+
+    #[test]
+    fn a_background_under_part_of_a_coloured_line_keeps_the_colours() {
+        let set = "\x1b[48;5;238m";
+        assert_eq!(
+            super::under_bg_chars("ab\x1b[32mcd\x1b[0mef", 1, 4, 238),
+            format!("a{set}b\x1b[32mcd\x1b[0m{set}\x1b[49mef")
+        );
+        // A link takes no place, and a range past the end closes at the end.
+        let link = "\x1b]8;;https://x\x1b\\L\x1b]8;;\x1b\\é";
+        assert_eq!(super::under_bg_chars(link, 1, 9, 1), "\x1b]8;;https://x\x1b\\L\x1b]8;;\x1b\\\x1b[48;5;1mé\x1b[49m");
+        assert_eq!(super::under_bg_chars("abc", 2, 2, 1), "abc");
     }
 
     #[test]

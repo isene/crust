@@ -89,6 +89,7 @@ style::bold("text")              // Bold
 style::italic("text")            // Italic
 style::underline("text")         // Underline
 style::under_bg(&row, 238)       // Grey under a row, its colours kept
+style::under_bg_chars(&line, 4, 9, 238) // The same under characters 4 to 8
 style::reverse("text")           // Reverse video
 style::coded("text", "196,0,bi") // Coded: fg,bg,attrs
 style::styled("text", "196,0,bi")  // Alias for coded()
