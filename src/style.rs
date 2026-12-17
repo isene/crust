@@ -274,6 +274,39 @@ pub fn set_bg_rgb(r: u8, g: u8, b: u8) -> String {
     format!("\x1b[48;2;{r};{g};{b}m")
 }
 
+/// A background under text that has colours of its own, such as a picked
+/// row: the text keeps its colours, and each reset inside it puts the
+/// background back. Ends with the background at the default (SGR 49).
+pub fn under_bg(text: &str, color: u8) -> String {
+    let set = set_bg(color);
+    let mut out = String::with_capacity(text.len() + 32);
+    out.push_str(&set);
+    let mut rest = text;
+    while let Some(i) = rest.find("\x1b[") {
+        out.push_str(&rest[..i]);
+        let seq = &rest[i..];
+        let end = seq[2..].find(|c: char| !(c.is_ascii_digit() || c == ';' || c == ':')).map(|e| e + 2);
+        match end {
+            // An SGR run that clears the background: a full reset or SGR 49.
+            Some(e) if seq.as_bytes()[e] == b'm' => {
+                out.push_str(&seq[..=e]);
+                if seq[2..e].split(';').any(|p| p.is_empty() || p == "0" || p == "49") {
+                    out.push_str(&set);
+                }
+                rest = &seq[e + 1..];
+            }
+            // Any other sequence passes as it is.
+            _ => {
+                out.push_str(&seq[..2]);
+                rest = &seq[2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out.push_str("\x1b[49m");
+    out
+}
+
 /// Return the background to the terminal default (SGR 49).
 pub fn reset_bg() -> String {
     "\x1b[49m".to_string()
@@ -320,6 +353,17 @@ pub fn rgb_to_xterm(r: u8, g: u8, b: u8) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_background_under_coloured_text_keeps_the_colours() {
+        let row = "a\x1b[32mb\x1b[0mc\x1b[34md\x1b[39me";
+        assert_eq!(
+            super::under_bg(row, 238),
+            "\x1b[48;5;238ma\x1b[32mb\x1b[0m\x1b[48;5;238mc\x1b[34md\x1b[39me\x1b[49m"
+        );
+        assert_eq!(super::under_bg("x\x1b[mY", 1), "\x1b[48;5;1mx\x1b[m\x1b[48;5;1mY\x1b[49m");
+        assert_eq!(super::under_bg("plain", 2), "\x1b[48;5;2mplain\x1b[49m");
+    }
+
     #[test]
     fn tint_seq_names_the_colour_or_goes_back() {
         assert_eq!(super::tint_seq(Some((0, 255, 65))), "\x1b]7701;#00ff41\x1b\\");

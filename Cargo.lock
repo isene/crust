@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "fe2o3-crust"
-version = "0.1.82"
+version = "0.1.84"
 dependencies = [
  "crossterm",
  "libc",
