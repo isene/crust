@@ -130,6 +130,20 @@ impl Crust {
         io::stdout().flush().ok();
     }
 
+    /// Hold the terminal's paint until `end_frame`, so a screen drawn in
+    /// parts (a clear, then each box) shows as one picture, with no blank
+    /// screen between. A terminal without synchronized output (DECSET
+    /// 2026) ignores it; glass paints anyway after a second.
+    pub fn begin_frame() {
+        print!("\x1b[?2026h");
+    }
+
+    /// Show the picture held since `begin_frame`.
+    pub fn end_frame() {
+        print!("\x1b[?2026l");
+        io::stdout().flush().ok();
+    }
+
     /// Set terminal window title via OSC escape
     pub fn set_title(title: &str) {
         print!("\x1b]0;{}\x07", title);
